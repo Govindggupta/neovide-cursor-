@@ -4,7 +4,7 @@
 
 // --- Color and Appearance ---
 const cursorColor = "#e5e5e5"; // cursor color (hex)
-const cursorOpacity = 0.7; // cursor opacity (0-1)
+const cursorOpacity = 0.8; // cursor opacity (0-1)
 
 // --- Shadow Glow ---
 const useShadow = false; // shadow toggle (boolean)
@@ -12,9 +12,9 @@ const shadowColor = cursorColor; // shadow color (hex)
 const shadowBlur = 0; // shadow blur radius (px)
 
 // --- Animation Timing ---
-const animationLength = 0.10; // standard animation duration (seconds)
-const shortAnimationLength = 0.04; // short distance animation duration (seconds)
-const shortMoveThreshold = 2.001; // threshold for short move detection (character widths)
+const animationLength = 0.2; // standard animation duration (seconds)
+const shortAnimationLength = 0.05; // short distance animation duration (seconds)
+const shortMoveThreshold = 8; // threshold for short move detection (pixels)
 
 // --- Trail Dynamics Control ---
 const trailSize = 1; // animation trail density (0-1)
@@ -529,14 +529,8 @@ class GlobalCursorManager {
         if (rect.left > 0 || rect.top > 0) {
           const instance = createNeovideCursor({ canvas: this.canvas });
           instance.updateCursorSize(rect.width, rect.height);
-          instance.move(
-            rect.left,
-            rect.top,
-            globalCursorState.lastX ? {
-              x: globalCursorState.lastX,
-              y: globalCursorState.lastY
-            } : null
-          );
+          // Use setPosition for initial setup to avoid startup animation lag
+          instance.setPosition(rect.left, rect.top);
 
           this.cursors.set(cursorId, {
             instance,
