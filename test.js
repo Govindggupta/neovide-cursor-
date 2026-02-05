@@ -4,7 +4,7 @@
 
 // --- Color and Appearance ---
 const cursorColor = "#e5e5e5"; // cursor color (hex)
-const cursorOpacity = 0.8; // cursor opacity (0-1)
+const cursorOpacity = 0.9; // cursor opacity (0-1)
 
 // --- Shadow Glow ---
 const useShadow = false; // shadow toggle (boolean)
@@ -199,7 +199,11 @@ class Corner {
       y: (target.y - this.previousDestination.y) / cursorDimensions.height
     };
 
-    const isShortJump = Math.abs(jumpVec.x) <= shortMoveThreshold && Math.abs(jumpVec.y) <= 0.001;
+    // Use raw pixel distance for short-move detection so behavior is consistent
+    // regardless of cursor width (block cursor in normal mode vs thin cursor in insert mode)
+    const pixelDistX = Math.abs(target.x - this.previousDestination.x);
+    const pixelDistY = Math.abs(target.y - this.previousDestination.y);
+    const isShortJump = pixelDistX <= shortMoveThreshold && pixelDistY <= 0.5;
 
     let len;
     if (isShortJump) {
