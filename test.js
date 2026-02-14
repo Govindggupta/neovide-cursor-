@@ -534,7 +534,10 @@ class GlobalCursorManager {
         } : null;
       }
 
-      if (data.isJumping && hasMoved) {
+      if (data.isJumping) {
+        // Fire immediately on pane switch — don't wait for hasMoved.
+        // The cursor DOM may not have moved, but the animation source
+        // (globalCursorState from the other pane) is different.
         data.instance.updateCursorSize(rect.width, rect.height);
         data.instance.move(rect.left, rect.top, data.jumpSource);
         data.isJumping = false;
