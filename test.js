@@ -3,7 +3,7 @@
 // ====================================================================
 
 // --- Color and Appearance ---
-const cursorColor = "#e5e5e5"; // cursor color (hex)
+const cursorColor = "#ffffff"; // cursor color (hex)
 const cursorOpacity = 1; // cursor opacity (0-1)
 
 // --- Shadow Glow ---
@@ -11,14 +11,22 @@ const useShadow = false; // shadow toggle (boolean)
 const shadowColor = cursorColor; // shadow color (hex)
 const shadowBlur = 0; // shadow blur radius (px)
 
-// --- Hexagonal Trail ---
-const trailDuration = 0.3; // trail animation duration (seconds) — matches GLSL DURATION
-const saturationBoost = 1.8; // color saturation multiplier for trail
+// --- Animation Timing ---
+const animationLength = 0.15; // standard animation duration (seconds)
+const shortAnimationLength = 0.04; // short distance animation duration (seconds)
+const shortMoveThreshold = 2.001; // threshold for short move detection (character widths)
+
+// --- Trail Dynamics Control ---
+const trailSize = 1; // animation trail density (0-1)
 
 // --- Global Management ---
 const cursorUpdatePollingRate = 100; // DOM scan interval (ms) - affects performance, don't go below 100
 const cursorDisappearDelay = 50; // trail disappear delay (ms)
 const cursorFadeOutDuration = 0.075; // trail fade out duration (seconds)
+const paneSwitchGraceMs = 45; // wait briefly on pane activation to capture click-reposition before jump
+
+// --- Max Trail Distance ---
+const maxTrailDistanceFactor = 100; // maximum stretch factor (prevents corners from flying off)
 
 // --- CSS Transition Strings ---
 const canvasFadeTransitionCss = `opacity ${cursorFadeOutDuration}s ease-out`;
@@ -44,6 +52,13 @@ const globalCursorState = {
 // ====================================================================
 // SECTION 3: Utility Functions
 // ====================================================================
+
+const STANDARD_CORNERS = [
+  { x: -0.5, y: -0.5 }, // Top-Left
+  { x: 0.5, y: -0.5 },  // Top-Right
+  { x: 0.5, y: 0.5 },   // Bottom-Right
+  { x: -0.5, y: 0.5 }   // Bottom-Left
+];
 
 const helperCanvas = document.createElement("canvas");
 const helperCtx = helperCanvas.getContext("2d");
@@ -92,134 +107,199 @@ function clamp(val, min, max) {
   return Math.min(Math.max(val, min), max);
 }
 
-function lerp(a, b, t) {
-  return a * (1 - t) + b * t;
-}
-
-function vec2Lerp(a, b, t) {
-  return { x: lerp(a.x, b.x, t), y: lerp(a.y, b.y, t) };
-}
-
-// ====================================================================
-// SECTION 4: Easing & Geometry Helpers
-// ====================================================================
-
-/**
- * easeCubicOut - Cubic ease-out function for smooth trail animation
- * Ported directly from the GLSL shader's easeClamped():
- *   float t = 1.0 - x;
- *   return 1.0 - t * t * t;
- */
-function easeCubicOut(x) {
-  const t = 1 - x;
-  return 1 - t * t * t;
-}
-
-/**
- * getQuad - Construct a cursor quad (4 corners) from top-left position and size
- * Matches the GLSL Quad struct and getQuad() function, adapted for Canvas Y-down coords
- */
-function getQuad(x, y, w, h) {
-  return {
-    topLeft: { x, y },
-    topRight: { x: x + w, y },
-    bottomLeft: { x, y: y + h },
-    bottomRight: { x: x + w, y: y + h }
-  };
-}
-
-/**
- * selectTrailCorners - Pick 3 trailing corners from a quad based on movement direction
- * Direct port of the GLSL selectTrailCorners() using mix() → lerp
- *
- * selX: 1 if moving right, 0 if moving left
- * selY: 1 if moving up on screen, 0 if moving down (Canvas Y-down inverted)
- *
- * Returns in counter-clockwise order for hexagon construction:
- *   p1 = diagonal trailing corner (animated slowest — creates the pointed tail)
- *   p2, p3 = adjacent trailing corners (animated at double speed)
- */
-function selectTrailCorners(q, selX, selY) {
-  const p1 = vec2Lerp(
-    vec2Lerp(q.topRight, q.topLeft, selX),
-    vec2Lerp(q.bottomRight, q.bottomLeft, selX),
-    selY
-  );
-  const p2 = vec2Lerp(
-    vec2Lerp(q.topLeft, q.bottomLeft, selX),
-    vec2Lerp(q.topRight, q.bottomRight, selX),
-    selY
-  );
-  const p3 = vec2Lerp(
-    vec2Lerp(q.bottomRight, q.topRight, selX),
-    vec2Lerp(q.bottomLeft, q.topLeft, selX),
-    selY
-  );
-  return { p1, p2, p3 };
-}
-
-/**
- * selectCorners - Pick 4 corners from a quad based on movement direction
- * Direct port of the GLSL selectCorners()
- *
- * p1 = diagonal trailing corner (opposite to movement direction)
- * p2, p3 = side trailing corners
- * p4 = leading corner (in the direction of movement)
- */
-function selectCorners(q, selX, selY) {
-  const { p1, p2, p3 } = selectTrailCorners(q, selX, selY);
-  const p4 = vec2Lerp(
-    vec2Lerp(q.bottomLeft, q.bottomRight, selX),
-    vec2Lerp(q.topLeft, q.topRight, selX),
-    selY
-  );
-  return { p1, p2, p3, p4 };
+function normalize(vec) {
+  const len = Math.hypot(vec.x, vec.y);
+  if (!len) return { x: 0, y: 0 };
+  return { x: vec.x / len, y: vec.y / len };
 }
 
 // ====================================================================
-// SECTION 5: Cursor Instance Creator (Hexagonal Trail)
+// SECTION 4: Damped Spring Animation
 // ====================================================================
 
 /**
- * createNeovideCursor - Implements the Ghostty terminal GLSL hexagonal cursor trail effect
- *
- * The effect works by:
- * 1. Constructing a hexagon from current and previous cursor positions (2 quads → 6 vertices)
- * 2. Selecting corners based on movement direction (trailing side vs leading side)
- * 3. Animating the trailing corners with cubic ease-out, where the diagonal
- *    trailing corner (opposite to movement) moves slowest
- * 4. The two adjacent trailing corners animate at double speed (min(progress*2, 1))
- * 5. Enhanced color saturation applied to the trail for visual impact
- * 6. Current cursor rect drawn on top with original color (removes trail overlap)
+ * DampedSpringAnimation - Simulates critically damped motion
+ * Ensures the object reaches its target as fast as possible without oscillation
+ */
+class DampedSpringAnimation {
+  constructor(length = animationLength) {
+    this.position = 0;
+    this.velocity = 0;
+    this.animationLength = length;
+  }
+
+  update(dt) {
+    if (this.animationLength <= dt || Math.abs(this.position) < 0.001) {
+      this.reset();
+      return false;
+    }
+    const omega = 4.0 / this.animationLength;
+    const a = this.position;
+    const b = this.position * omega + this.velocity;
+    const c = Math.exp(-omega * dt);
+    this.position = (a + b * dt) * c;
+    this.velocity = c * (-a * omega - b * dt * omega + b);
+    return Math.abs(this.position) >= 0.01;
+  }
+
+  reset() {
+    this.position = 0;
+    this.velocity = 0;
+  }
+}
+
+// ====================================================================
+// SECTION 5: Corner Control
+// ====================================================================
+
+/**
+ * Corner - Manages each independent corner point of the cursor
+ * Handles local-to-global coordinate projection, spring scheduling, and alignment calculation
+ */
+class Corner {
+  constructor(relativePosition) {
+    this.relativePosition = relativePosition;
+    this.currentPosition = { x: 0, y: 0 };
+    this.previousDestination = { x: -1e5, y: -1e5 };
+    this.animationX = new DampedSpringAnimation(animationLength);
+    this.animationY = new DampedSpringAnimation(animationLength);
+    this.targetDim = { width: 8, height: 18 };
+  }
+
+  getDestination(center, cursorDimensions) {
+    return {
+      x: center.x + this.relativePosition.x * cursorDimensions.width,
+      y: center.y + this.relativePosition.y * cursorDimensions.height
+    };
+  }
+
+  calculateDirectionAlignment(cursorDimensions, destination) {
+    const relativeScaled = {
+      x: this.relativePosition.x * cursorDimensions.width,
+      y: this.relativePosition.y * cursorDimensions.height
+    };
+    const cornerDestination = {
+      x: destination.x + relativeScaled.x,
+      y: destination.y + relativeScaled.y
+    };
+    const travelDirection = normalize({
+      x: cornerDestination.x - this.currentPosition.x,
+      y: cornerDestination.y - this.currentPosition.y
+    });
+    const cornerDirection = normalize(this.relativePosition);
+    return travelDirection.x * cornerDirection.x + travelDirection.y * cornerDirection.y;
+  }
+
+  jump(destination, cursorDimensions, rank) {
+    // Lock current target dimensions to prevent oscillation during size changes
+    this.targetDim = { ...cursorDimensions };
+    
+    const target = this.getDestination(destination, cursorDimensions);
+    const jumpVec = {
+      x: (target.x - this.previousDestination.x) / cursorDimensions.width,
+      y: (target.y - this.previousDestination.y) / cursorDimensions.height
+    };
+
+    const isShortJump = Math.abs(jumpVec.x) <= shortMoveThreshold && Math.abs(jumpVec.y) <= 0.001;
+
+    let len;
+    if (isShortJump) {
+      len = Math.min(animationLength, shortAnimationLength);
+    } else {
+      const leading = animationLength * clamp(1 - trailSize, 0, 1);
+      const trailing = animationLength;
+      if (rank >= 2) {
+        len = leading;
+      } else if (rank === 1) {
+        len = (leading + trailing) / 2;
+      } else {
+        len = trailing;
+      }
+    }
+
+    this.animationX.animationLength = len;
+    this.animationY.animationLength = len;
+  }
+
+  update(cursorDimensions, destination, dt, immediate) {
+    const cornerDestination = this.getDestination(destination, cursorDimensions);
+
+    if (cornerDestination.x !== this.previousDestination.x || cornerDestination.y !== this.previousDestination.y) {
+      const delta = {
+        x: cornerDestination.x - this.currentPosition.x,
+        y: cornerDestination.y - this.currentPosition.y
+      };
+      this.animationX.position = delta.x;
+      this.animationY.position = delta.y;
+      this.previousDestination = { ...cornerDestination };
+    }
+
+    if (immediate) {
+      this.currentPosition = { ...cornerDestination };
+      this.animationX.reset();
+      this.animationY.reset();
+      return false;
+    }
+
+    const animX = this.animationX.update(dt);
+    const animY = this.animationY.update(dt);
+
+    // Clamp trail distance to prevent corners from flying off screen
+    const maxD = Math.max(cursorDimensions.width, cursorDimensions.height) * maxTrailDistanceFactor;
+    this.animationX.position = clamp(this.animationX.position, -maxD, maxD);
+    this.animationY.position = clamp(this.animationY.position, -maxD, maxD);
+
+    this.currentPosition = {
+      x: cornerDestination.x - this.animationX.position,
+      y: cornerDestination.y - this.animationY.position
+    };
+
+    return Math.abs(this.animationX.position) > 0.5 || Math.abs(this.animationY.position) > 0.5;
+  }
+}
+
+function computeCornerRanks(corners, cursorDimensions, destination) {
+  const aligned = corners
+    .map((corner, index) => ({
+      index,
+      value: corner.calculateDirectionAlignment(cursorDimensions, destination)
+    }))
+    .sort((a, b) => {
+      if (a.value === b.value) return a.index - b.index;
+      return a.value - b.value;
+    });
+  const ranks = Array(corners.length).fill(0);
+  aligned.forEach((item, rank) => ranks[item.index] = rank);
+  return ranks;
+}
+
+// ====================================================================
+// SECTION 6: Cursor Instance Creator
+// ====================================================================
+
+/**
+ * createNeovideCursor - Factory function that generates and manages a complete cursor rendering logic
  */
 function createNeovideCursor(options) {
   const canvas = options?.canvas;
   const context = canvas.getContext("2d");
-
-  // Pre-compute color values
+  
+  // Pre-compute color values to reduce per-frame overhead
   const colorObj = resolveColor(cursorColor);
-  const cursorAlpha = Math.floor(colorObj.a * cursorOpacity);
-  const finalColorCss = rgbaToCss({ ...colorObj, a: cursorAlpha });
-
-  // Compute saturated trail color — matches the GLSL:
-  //   float gray = dot(iCurrentCursorColor.rgb, vec3(0.299, 0.587, 0.114));
-  //   mix(vec4(vec3(gray), a), iCurrentCursorColor, saturationBoost)
-  const gray = 0.299 * colorObj.r + 0.587 * colorObj.g + 0.114 * colorObj.b;
-  const trailColorCss = rgbaToCss({
-    r: clamp(Math.round(gray + (colorObj.r - gray) * saturationBoost), 0, 255),
-    g: clamp(Math.round(gray + (colorObj.g - gray) * saturationBoost), 0, 255),
-    b: clamp(Math.round(gray + (colorObj.b - gray) * saturationBoost), 0, 255),
-    a: cursorAlpha
+  const finalColorCss = rgbaToCss({
+    ...colorObj,
+    a: Math.floor(colorObj.a * cursorOpacity)
   });
-
   const shadowColorCss = useShadow ? rgbaToCss(resolveColor(shadowColor)) : null;
 
   let cursorDimensions = { width: 8, height: 18 };
-  let currentPos = { x: 0, y: 0 };
-  let previousPos = { x: 0, y: 0 };
-  let previousSize = { width: 8, height: 18 };
-  let timeCursorChange = -Infinity;
+  let destination = { x: 0, y: 0 };
+  let centerDestination = { x: 0, y: 0 };
+  let lastTimestamp = performance.now();
   let initialized = false;
+  let jumped = false;
+
+  const corners = STANDARD_CORNERS.map(rel => new Corner(rel));
 
   function updateCursorSize(width, height) {
     if (width > 0) {
@@ -229,14 +309,21 @@ function createNeovideCursor(options) {
   }
 
   /**
-   * move - Set cursor target position and start trail animation
-   * @param {number} x - Target X coordinate (top-left)
-   * @param {number} y - Target Y coordinate (top-left)
+   * move - External driver interface, tells the plugin the cursor's target coordinates
+   * @param {number} x - Target X coordinate
+   * @param {number} y - Target Y coordinate  
    * @param {object|null} fromSource - Source position for cross-editor transitions
    */
   function move(x, y, fromSource = null) {
     if ((x <= 0 && y <= 0) || isNaN(x) || isNaN(y)) return;
 
+    destination = { x, y };
+    centerDestination = {
+      x: destination.x + cursorDimensions.width / 2,
+      y: destination.y + cursorDimensions.height / 2
+    };
+
+    // Initialize or re-initialize corners when switching editors
     if (!initialized || fromSource) {
       const src = fromSource || (globalCursorState.lastX != null ? {
         x: globalCursorState.lastX,
@@ -244,139 +331,113 @@ function createNeovideCursor(options) {
       } : null);
 
       if (src) {
-        previousPos = { x: src.x, y: src.y };
-        previousSize = {
+        const oldDim = {
           width: globalCursorState.lastWidth || cursorDimensions.width,
           height: globalCursorState.lastHeight || cursorDimensions.height
         };
+        corners.forEach(corner => {
+          corner.targetDim = { ...oldDim };
+          const dest = corner.getDestination({ x: src.x, y: src.y }, oldDim);
+          corner.currentPosition = { ...dest };
+          corner.previousDestination = { ...dest };
+        });
       } else {
-        previousPos = { x, y };
-        previousSize = { ...cursorDimensions };
+        // No source coordinates, initialize directly at target
+        corners.forEach(corner => {
+          corner.targetDim = { ...cursorDimensions };
+          const dest = corner.getDestination(centerDestination, cursorDimensions);
+          corner.currentPosition = { ...dest };
+          corner.previousDestination = { ...dest };
+        });
       }
       initialized = true;
-    } else {
-      previousPos = { ...currentPos };
-      previousSize = { ...cursorDimensions };
     }
 
-    currentPos = { x, y };
-    timeCursorChange = performance.now() / 1000;
+    jumped = true;
 
-    // Update global state for cross-editor transitions (top-left coordinates)
-    globalCursorState.lastX = x;
-    globalCursorState.lastY = y;
+    // Update global state for cross-editor transitions
+    globalCursorState.lastX = centerDestination.x;
+    globalCursorState.lastY = centerDestination.y;
     globalCursorState.lastWidth = cursorDimensions.width;
     globalCursorState.lastHeight = cursorDimensions.height;
     globalCursorState.lastUpdated = Date.now();
   }
 
+  function drawCursorShape() {
+    if (!initialized) return;
+    
+    context.beginPath();
+    context.moveTo(corners[0].currentPosition.x, corners[0].currentPosition.y);
+    for (let i = 1; i < corners.length; i++) {
+      context.lineTo(corners[i].currentPosition.x, corners[i].currentPosition.y);
+    }
+    context.closePath();
+
+    context.fillStyle = finalColorCss;
+
+    if (useShadow) {
+      context.shadowColor = shadowColorCss;
+      context.shadowBlur = shadowBlur || Math.max(cursorDimensions.width, cursorDimensions.height) * 0.5;
+    }
+    context.fill();
+    
+    // Reset shadow to prevent affecting other draws
+    context.shadowBlur = 0;
+    context.shadowColor = "transparent";
+  }
+
   function setPosition(x, y) {
-    currentPos = { x, y };
-    previousPos = { x, y };
-    previousSize = { ...cursorDimensions };
-    timeCursorChange = -Infinity;
+    destination = { x, y };
+    centerDestination = {
+      x: destination.x + cursorDimensions.width / 2,
+      y: destination.y + cursorDimensions.height / 2,
+    };
+
+    corners.forEach(corner => {
+      const dest = corner.getDestination(centerDestination, cursorDimensions);
+      corner.currentPosition = { ...dest };
+      corner.previousDestination = { ...dest };
+      corner.animationX.reset();
+      corner.animationY.reset();
+    });
+
     initialized = true;
+    jumped = false;
   }
 
   /**
-   * updateLoopLogic - Per-frame hexagonal trail rendering
-   *
-   * Mirrors the GLSL mainImage() logic:
-   * 1. Compute baseProgress = clamp((time - timeCursorChange) / DURATION, 0, 1)
-   * 2. If progress >= 1.0, animation is complete
-   * 3. Compute eased values: easedProgress (normal), easedProgressDouble (2x speed)
-   * 4. Determine movement direction → select corners from current & previous quads
-   * 5. Interpolate trailing vertices: diagonal at easedProgress, sides at easedProgressDouble
-   * 6. Draw hexagon (trailP1 → trailP2 → currP2 → currP4 → currP3 → trailP3)
-   * 7. Draw current cursor rect on top with original color
-   *
-   * @param {boolean} isScrolling - Skip animation during scroll
-   * @param {boolean} shouldDraw - Whether to render (false if off-screen)
+   * updateLoopLogic - Per-frame physics and rendering update
+   * @param {boolean} isScrolling - Whether the page is currently scrolling
+   * @param {boolean} shouldDraw - Whether to render the cursor (false if off-screen)
    * @returns {boolean} - Whether animation is still in progress
    */
   function updateLoopLogic(isScrolling, shouldDraw) {
     if (!initialized) return false;
+    
+    const now = performance.now();
+    const dt = Math.min((now - lastTimestamp) / 1000, 1 / 30);
+    lastTimestamp = now;
 
-    const nowSec = performance.now() / 1000;
-    const baseProgress = clamp((nowSec - timeCursorChange) / trailDuration, 0, 1);
-    const isAnimating = baseProgress < 1.0 && !isScrolling;
+    const immediateMovement = isScrolling;
 
-    // During scroll, snap instantly (no trail deformation)
-    if (isScrolling) {
-      timeCursorChange = -Infinity;
+    if (jumped) {
+      const ranks = computeCornerRanks(corners, cursorDimensions, centerDestination);
+      corners.forEach((corner, index) => {
+        corner.jump(centerDestination, cursorDimensions, ranks[index]);
+      });
+      jumped = false;
     }
 
-    if (!shouldDraw) return isAnimating;
-
-    if (isAnimating) {
-      // Compute eased progress — matches GLSL:
-      //   float easedProgress = easeClamped(baseProgress);
-      //   float stretchedProgress = min(baseProgress * 2.0, 1.0);
-      //   float easedProgressDouble = easeClamped(stretchedProgress);
-      const easedProgress = easeCubicOut(baseProgress);
-      const stretchedProgress = Math.min(baseProgress * 2.0, 1.0);
-      const easedProgressDouble = easeCubicOut(stretchedProgress);
-
-      // Movement direction determines which corners trail
-      const deltaX = currentPos.x - previousPos.x;
-      const deltaY = currentPos.y - previousPos.y;
-      // selX: 1 when moving right, 0 when left — matches GLSL step(0.0, deltaPos.x)
-      // selY: 1 when moving up on screen, 0 when down — inverted for Canvas Y-down
-      const selX = deltaX >= 0 ? 1 : 0;
-      const selY = deltaY <= 0 ? 1 : 0;
-
-      // Construct quads for current and previous cursor positions
-      const currQuad = getQuad(currentPos.x, currentPos.y,
-        cursorDimensions.width, cursorDimensions.height);
-      const prevQuad = getQuad(previousPos.x, previousPos.y,
-        previousSize.width, previousSize.height);
-
-      // Select corners based on movement direction
-      const curr = selectCorners(currQuad, selX, selY);
-      const prev = selectTrailCorners(prevQuad, selX, selY);
-
-      // Interpolate trailing corners with differential easing:
-      //   - Diagonal corner (p1) uses normal easing → moves slowest → creates pointed tail
-      //   - Side corners (p2, p3) use doubled easing → move faster → hexagonal shape
-      // Matches GLSL:
-      //   vec2 trailP1 = mix(prevP1, currP1, easedProgress);
-      //   vec2 trailP2 = mix(prevP2, currP2, easedProgressDouble);
-      //   vec2 trailP3 = mix(prevP3, currP3, easedProgressDouble);
-      const trailP1 = vec2Lerp(prev.p1, curr.p1, easedProgress);
-      const trailP2 = vec2Lerp(prev.p2, curr.p2, easedProgressDouble);
-      const trailP3 = vec2Lerp(prev.p3, curr.p3, easedProgressDouble);
-
-      // Draw hexagonal trail shape
-      // Vertex order matches GLSL sdHexagon call:
-      //   sdHexagon(normCoord, trailP1, trailP2, currP2, currP4, currP3, trailP3)
-      context.beginPath();
-      context.moveTo(trailP1.x, trailP1.y);
-      context.lineTo(trailP2.x, trailP2.y);
-      context.lineTo(curr.p2.x, curr.p2.y);
-      context.lineTo(curr.p4.x, curr.p4.y);
-      context.lineTo(curr.p3.x, curr.p3.y);
-      context.lineTo(trailP3.x, trailP3.y);
-      context.closePath();
-
-      context.fillStyle = trailColorCss;
-      if (useShadow) {
-        context.shadowColor = shadowColorCss;
-        context.shadowBlur = shadowBlur || Math.max(cursorDimensions.width, cursorDimensions.height) * 0.5;
+    let isAnimating = false;
+    corners.forEach(corner => {
+      if (corner.update(cursorDimensions, centerDestination, dt, immediateMovement)) {
+        isAnimating = true;
       }
-      context.fill();
-      context.shadowBlur = 0;
-      context.shadowColor = "transparent";
+    });
 
-      // Clear current cursor area then redraw with original color
-      // Matches GLSL: fragColor.rgb = mix(fragColor.rgb, originalColor.rgb, step(sdfCurrentCursor, 0.0))
-      context.clearRect(currentPos.x, currentPos.y,
-        cursorDimensions.width, cursorDimensions.height);
+    if (shouldDraw) {
+      drawCursorShape();
     }
-
-    // Always draw cursor rect at current position (ensures cursor is visible during fade-out)
-    context.fillStyle = finalColorCss;
-    context.fillRect(currentPos.x, currentPos.y,
-      cursorDimensions.width, cursorDimensions.height);
 
     return isAnimating;
   }
@@ -385,12 +446,12 @@ function createNeovideCursor(options) {
 }
 
 // ====================================================================
-// SECTION 6: Global Cursor Manager
+// SECTION 7: Global Cursor Manager
 // ====================================================================
 
 /**
  * GlobalCursorManager - The system's control tower
- * Responsible for scanning DOM nodes, syncing multi-cursor instances,
+ * Responsible for scanning DOM nodes, syncing multi-cursor instances, 
  * controlling native cursor visibility, and rendering the Canvas
  */
 class GlobalCursorManager {
@@ -469,13 +530,13 @@ class GlobalCursorManager {
         if (rect.left > 0 || rect.top > 0) {
           const instance = createNeovideCursor({ canvas: this.canvas });
           instance.updateCursorSize(rect.width, rect.height);
-          // Animate from last known global position (triggers trail on pane/file switch)
           instance.move(
             rect.left,
             rect.top,
-            globalCursorState.lastX != null
-              ? { x: globalCursorState.lastX, y: globalCursorState.lastY }
-              : null
+            globalCursorState.lastX != null ? {
+              x: globalCursorState.lastX,
+              y: globalCursorState.lastY
+            } : null
           );
 
           this.cursors.set(cursorId, {
@@ -486,7 +547,8 @@ class GlobalCursorManager {
             isActive: false,
             isAnimating: false,
             isJumping: false,
-            jumpSource: null
+            jumpSource: null,
+            jumpStartAt: 0
           });
         }
       }
@@ -506,6 +568,7 @@ class GlobalCursorManager {
   loop() {
     this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
     let isAnyAnimating = false;
+    const frameNow = performance.now();
 
     for (const [id, data] of this.cursors) {
       // Clean up disconnected cursors
@@ -516,28 +579,27 @@ class GlobalCursorManager {
 
       const rect = data.target.getBoundingClientRect();
       const style = getComputedStyle(data.target);
-
+      
       // Determine if native cursor is logically visible (excluding split-screen hidden cursors)
-      const isNowActive =
-        style.visibility !== "hidden" &&
+      const isNowActive = 
+        style.visibility !== "hidden" && 
         style.display !== "none" &&
         !style.transform.includes("-10000px");
-
+      
       const hasMoved = rect.left !== data.lastX || rect.top !== data.lastY;
 
       // State management: handle jump guidance when cursor first activates
       if (isNowActive && !data.isActive) {
         data.isJumping = true;
+        data.jumpStartAt = frameNow;
         data.jumpSource = globalCursorState.lastX != null ? {
           x: globalCursorState.lastX,
           y: globalCursorState.lastY
         } : null;
       }
 
-      if (data.isJumping) {
-        // Fire immediately on pane switch — don't wait for hasMoved.
-        // The cursor DOM may not have moved, but the animation source
-        // (globalCursorState from the other pane) is different.
+      const jumpGraceElapsed = frameNow - data.jumpStartAt >= paneSwitchGraceMs;
+      if (data.isJumping && (hasMoved || jumpGraceElapsed)) {
         data.instance.updateCursorSize(rect.width, rect.height);
         data.instance.move(rect.left, rect.top, data.jumpSource);
         data.isJumping = false;
@@ -551,11 +613,11 @@ class GlobalCursorManager {
       }
 
       data.isActive = isNowActive;
-
+      
       if (isNowActive) {
         const isOffScreen = rect.right < 0 || rect.bottom < 0 ||
           rect.left > window.innerWidth || rect.top > window.innerHeight;
-
+        
         const anim = data.instance.updateLoopLogic(this.isScrolling, !isOffScreen);
         if (anim) isAnyAnimating = true;
         data.isAnimating = anim;
@@ -565,8 +627,8 @@ class GlobalCursorManager {
     }
 
     // Visibility strategy:
-    // While animating: hide native cursor, render trail Canvas
-    // After stopping: restore native cursor (for clarity), fade out trail Canvas
+    // While animating: hide native cursor, render physics Canvas
+    // After stopping: restore native cursor (for clarity), fade out physics Canvas
     if (isAnyAnimating) {
       this.canvas.style.transition = "none";
       this.canvas.style.opacity = "1";
@@ -596,11 +658,11 @@ class GlobalCursorManager {
 }
 
 // ====================================================================
-// SECTION 7: Initialization
+// SECTION 8: Initialization
 // ====================================================================
 
 if (document.readyState === "loading") {
   document.addEventListener("DOMContentLoaded", () => new GlobalCursorManager());
 } else {
   new GlobalCursorManager();
-}
+} 
